@@ -1,0 +1,146 @@
+import Dispatch
+import Foundation
+
+private enum QuillWireFault: Error {
+    case rateLimited
+    case badResponse
+}
+
+nonisolated struct QuillWireClient: Sendable {
+    struct Response: Sendable {
+        let body: Data
+        let url: URL
+    }
+
+    func get(_ url: URL, timeout: TimeInterval = 16) async throws -> Data {
+        try await getResponse(url, timeout: timeout).body
+    }
+
+    @concurrent
+    func resolveFinalURL(_ url: URL, trustURL: URL?, timeout: TimeInterval = 16) async throws -> URL {
+        let deadline = DispatchTime.now() + timeout
+        var current = url
+        var visited = Set<URL>()
+
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            if let trustURL, Self.quillSameTrustURL(current, trustURL) { return trustURL }
+            guard visited.insert(current).inserted else { throw URLError(.httpTooManyRedirects) }
+            guard let endpoint = Endpoint(current) else { throw URLError(.unsupportedURL) }
+            let response = try await QuillNetworkPipe.execute(
+                host: endpoint.host,
+                port: endpoint.port,
+                useTLS: endpoint.useTLS,
+                request: endpoint.request,
+                deadline: deadline
+            )
+            try Task.checkCancellation()
+
+            switch response.statusCode {
+            case 301, 302, 303, 307, 308:
+                guard let location = response.headers["location"], !location.isEmpty,
+                      let next = URL(string: location, relativeTo: current)?.absoluteURL else {
+                    throw QuillWireFault.badResponse
+                }
+                if let trustURL, Self.quillSameTrustURL(next, trustURL) { return trustURL }
+                current = next
+            case 200..<300:
+                return current
+            case 429:
+                throw QuillWireFault.rateLimited
+            default:
+                throw QuillWireFault.badResponse
+            }
+        }
+        throw URLError(.httpTooManyRedirects)
+    }
+
+    @concurrent
+    func getResponse(_ url: URL, timeout: TimeInterval = 16, abortOn trustURL: URL? = nil) async throws -> Response {
+        let deadline = DispatchTime.now() + timeout
+        var current = url
+        var visited = Set<URL>()
+
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            if let trustURL, Self.quillSameTrustURL(current, trustURL) {
+                return Response(body: Data(), url: trustURL)
+            }
+            guard visited.insert(current).inserted else { throw URLError(.httpTooManyRedirects) }
+            guard let endpoint = Endpoint(current) else { throw URLError(.unsupportedURL) }
+            let response = try await QuillNetworkPipe.execute(
+                host: endpoint.host,
+                port: endpoint.port,
+                useTLS: endpoint.useTLS,
+                request: endpoint.request,
+                deadline: deadline
+            )
+            try Task.checkCancellation()
+
+            switch response.statusCode {
+            case 301, 302, 303, 307, 308:
+                guard let location = response.headers["location"], !location.isEmpty,
+                      let next = URL(string: location, relativeTo: current)?.absoluteURL else {
+                    throw QuillWireFault.badResponse
+                }
+                if let trustURL, Self.quillSameTrustURL(next, trustURL) {
+                    return Response(body: Data(), url: trustURL)
+                }
+                current = next
+            case 200..<300:
+                if response.statusCode == 204 || response.statusCode == 205 {
+                    return Response(body: Data(), url: current)
+                }
+                let body = try QuillContentDecoder.decode(response.body, encoding: response.headers["content-encoding"])
+                return Response(body: body, url: current)
+            case 429:
+                throw QuillWireFault.rateLimited
+            default:
+                throw QuillWireFault.badResponse
+            }
+        }
+        throw URLError(.httpTooManyRedirects)
+    }
+
+    private static func quillSameTrustURL(_ lhs: URL, _ rhs: URL) -> Bool {
+        lhs.absoluteString == rhs.absoluteString
+            || lhs.absoluteURL == rhs.absoluteURL
+    }
+
+    static func isHTTPURL(_ url: URL) -> Bool { Endpoint(url) != nil }
+
+    private struct Endpoint {
+        let host: String
+        let port: UInt16
+        let useTLS: Bool
+        let request: Data
+
+        init?(_ url: URL) {
+            guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+                  let scheme = components.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let encodedHost = components.encodedHost, !encodedHost.isEmpty,
+                  components.user == nil, components.password == nil,
+                  components.rangeOfPort == nil || components.port != nil else { return nil }
+            host = encodedHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            useTLS = scheme == "https"
+            guard let port = UInt16(exactly: components.port ?? (useTLS ? 443 : 80)), port != 0 else { return nil }
+            self.port = port
+
+            var authority = host.contains(":") ? "[\(host)]" : host
+            if let explicitPort = components.port { authority += ":\(explicitPort)" }
+            var target = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
+            if let query = components.percentEncodedQuery { target += "?\(query)" }
+
+            request = Data([
+                "GET \(target) HTTP/1.1",
+                "Host: \(authority)",
+                "User-Agent: \(QuillPathForge.userAgentToken())",
+                "Accept: */*",
+                "Accept-Encoding: gzip, deflate",
+                "Connection: close",
+                "", ""
+            ].joined(separator: "\r\n").utf8)
+        }
+    }
+}
